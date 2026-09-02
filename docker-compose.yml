@@ -1,0 +1,126 @@
+x-app: &app
+  build: .
+  image: fabsim:latest
+  restart: unless-stopped
+  volumes:
+    - ./data:/app/data
+    - ./models:/app/models
+  environment: &env
+    REDIS_URL: redis://redis:6379/0
+    DATABASE_URL: postgresql://fabsim:fabsim@timescaledb:5432/fabsim
+    API_URL: http://api:8000
+    HOST_URL: http://host:8100
+    SIM_URL: http://equipment:5100
+    EQUIPMENT_HOST: equipment
+    SEED: "7"
+    WAFER_SECONDS: ${WAFER_SECONDS:-1.0}
+    SAMPLE_HZ: ${SAMPLE_HZ:-10}
+  depends_on: &deps
+    timescaledb: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+x-health: &health
+  interval: 5s
+  timeout: 3s
+  retries: 12
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:2.17.2-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fabsim
+      POSTGRES_PASSWORD: fabsim
+      POSTGRES_DB: fabsim
+    volumes:
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports: ["5432:5432"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U fabsim -d fabsim"], <<: *health }
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes: [redisdata:/data]
+    ports: ["6379:6379"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], <<: *health }
+
+  equipment:
+    <<: *app
+    command: python -m fabsim.equipment
+    depends_on: {}
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:5100/health')"], <<: *health }
+
+  host:
+    <<: *app
+    command: python -m fabsim.host
+    depends_on:
+      redis: { condition: service_healthy }
+      equipment: { condition: service_healthy }
+    ports: ["8100:8100"]
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8100/health')"], <<: *health }
+
+  ingest:
+    <<: *app
+    command: python -m fabsim.ingest
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8201/health')"], <<: *health }
+
+  mes:
+    <<: *app
+    command: python -m fabsim.mes
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8202/health')"], <<: *health }
+
+  spc:
+    <<: *app
+    command: python -m fabsim.spc_engine
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8203/health')"], <<: *health }
+
+  classifier:
+    <<: *app
+    command: python -m fabsim.classifier
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8204/health')"], <<: *health }
+
+  api:
+    <<: *app
+    command: python -m fabsim.api
+    ports: ["8000:8000"]
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"], <<: *health }
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/fabsim.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: { timescaledb: { condition: service_healthy } }
+
+  # one-shot jobs: docker compose run --rm <name>
+  demo:
+    <<: *app
+    restart: "no"
+    profiles: [jobs]
+    command: python -m fabsim.demo main
+    depends_on:
+      api: { condition: service_healthy }
+      host: { condition: service_healthy }
+
+  train:
+    <<: *app
+    restart: "no"
+    profiles: [jobs]
+    depends_on: {}
+    volumes:
+      - .:/app/src:ro
+      - ./data:/app/data
+      - ./models:/app/models
+    command: sh -c "test -f data/wm811k_64.npz || python -m fabsim.wafermap src/LSWMD.pkl; python -m fabsim.train"
+
+volumes:
+  pgdata:
+  redisdata:
