@@ -1,0 +1,10 @@
+apiVersion: 1
+datasources:
+  - name: TimescaleDB
+    uid: fabsim-pg
+    type: grafana-postgresql-datasource
+    url: timescaledb:5432
+    user: fabsim
+    isDefault: true
+    jsonData: { database: fabsim, sslmode: disable, timescaledb: true, postgresVersion: 1600 }
+    secureJsonData: { password: fabsim }
